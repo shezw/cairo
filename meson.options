@@ -1,3 +1,6 @@
+option('image-span-cache', type : 'boolean', value : false,
+       description : 'Reuse bounded coverage spans for repeated solid image fills')
+
 # Cairo font backends
 option('dwrite', type : 'feature', value : 'auto')
 option('fontconfig', type : 'feature', value : 'auto')

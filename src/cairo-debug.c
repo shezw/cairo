@@ -82,6 +82,10 @@ cairo_debug_reset_static_data (void)
 
     _cairo_pattern_reset_static_data ();
 
+#if CAIRO_IMAGE_SPAN_CACHE && CAIRO_NO_MUTEX
+    _cairo_span_cache_reset_static_data ();
+#endif
+
     _cairo_clip_reset_static_data ();
 
     _cairo_image_reset_static_data ();

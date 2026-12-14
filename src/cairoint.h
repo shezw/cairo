@@ -1603,6 +1603,11 @@ cairo_private void
 _cairo_image_scaled_glyph_fini (cairo_scaled_font_t *scaled_font,
 				cairo_scaled_glyph_t *scaled_glyph);
 
+#if CAIRO_IMAGE_SPAN_CACHE && CAIRO_NO_MUTEX
+cairo_private void
+_cairo_span_cache_reset_static_data (void);
+#endif
+
 cairo_private void
 _cairo_image_reset_static_data (void);
 

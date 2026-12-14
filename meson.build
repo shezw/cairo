@@ -41,6 +41,9 @@ endif
 cairo_darwin_versions = ['1.0', '@0@.@1@.@2@'.format(cairo_version_major, cairo_version_minor, cairo_version_micro)]
 
 conf = configuration_data()
+if get_option('image-span-cache')
+  conf.set('CAIRO_IMAGE_SPAN_CACHE', 1)
+endif
 
 cc = meson.get_compiler('c')
 
@@ -831,6 +834,13 @@ endif
 deps += internal_deps
 
 subdir('src')
+
+# The span regression test runs on image-only builds without PNG.
+if get_option('image-span-cache') and not get_option('tests').disabled()
+  span_test = executable('image-span-cache', 'test/image-span-cache.c',
+    dependencies: [libcairo_dep])
+  test('image-span-cache', span_test)
+endif
 
 if feature_conf.get('CAIRO_HAS_PNG_FUNCTIONS', 0) == 1
   subdir('boilerplate')

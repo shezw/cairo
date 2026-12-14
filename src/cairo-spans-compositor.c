@@ -54,6 +54,304 @@
 #include "cairo-surface-snapshot-private.h"
 #include "cairo-surface-observer-private.h"
 
+/* Cache the scan converter's output, never the destination or the source.
+ * Only small paths can enter the cache. Compare device coordinates exactly
+ * after accounting for an integer offset in both the path and the clip. */
+typedef struct _span_entry span_entry_t;
+
+#if CAIRO_IMAGE_SPAN_CACHE
+struct _span_entry {
+    cairo_path_fixed_t path;
+    cairo_clip_t clip;
+    cairo_fill_rule_t rule;
+    cairo_antialias_t aa;
+    double tolerance;
+    cairo_rectangle_int_t bounds, bounded, unbounded, mask;
+    int span_dx;
+    unsigned int num_rows, num_spans;
+    struct {
+	int y, height;
+	unsigned int count;
+    } rows[32];
+    cairo_half_open_span_t spans[192];
+};
+
+typedef struct {
+    span_entry_t *entries[16];
+    unsigned int count;
+    /* A moving shape should not evict stationary controls on its first
+     * appearance. This history is only an admission filter, never a key. */
+    uint32_t recent[32];
+    unsigned int cursor;
+} span_cache_t;
+
+#if CAIRO_NO_MUTEX
+/* A single-threaded renderer can recreate its image surface every frame.
+ * Keep one bounded cache across targets, like the solid pattern cache.
+ * No source, destination or pixel buffer is retained. */
+static span_cache_t *shared_span_cache;
+#else
+static const cairo_user_data_key_t span_cache_key;
+#endif
+
+static void
+span_cache_destroy (void *data)
+{
+    span_cache_t *cache = data;
+    unsigned int i;
+
+    for (i = 0; i < cache->count; i++) {
+	span_entry_t *entry = cache->entries[i];
+	if (entry) {
+	    _cairo_path_fixed_fini (&entry->path);
+	    if (entry->clip.path)
+		_cairo_clip_path_destroy (entry->clip.path);
+	    free (entry);
+	}
+    }
+    free (cache);
+}
+
+#if CAIRO_NO_MUTEX
+void
+_cairo_span_cache_reset_static_data (void)
+{
+    if (shared_span_cache) {
+	span_cache_destroy (shared_span_cache);
+	shared_span_cache = NULL;
+    }
+}
+#endif
+
+static cairo_bool_t
+translated_point_equal (const cairo_point_t *a, const cairo_point_t *b,
+			cairo_fixed_t dx, cairo_fixed_t dy)
+{
+    return (int64_t) a->x + dx == b->x && (int64_t) a->y + dy == b->y;
+}
+
+static cairo_bool_t
+translated_path_equal (const cairo_path_fixed_t *a, const cairo_path_fixed_t *b,
+		       cairo_fixed_t dx, cairo_fixed_t dy)
+{
+    const cairo_path_buf_t *x = cairo_path_head (a), *y = cairo_path_head (b);
+    unsigned int i;
+
+    if (! dx && ! dy)
+	return _cairo_path_fixed_equal (a, b);
+
+    /* Both paths were checked to fit one buffer. */
+    if (x->num_ops != y->num_ops || x->num_points != y->num_points ||
+	! translated_point_equal (&a->extents.p1, &b->extents.p1, dx, dy) ||
+	! translated_point_equal (&a->extents.p2, &b->extents.p2, dx, dy) ||
+	memcmp (x->op, y->op, x->num_ops))
+	return FALSE;
+
+    for (i = 0; i < x->num_points; i++)
+	if (! translated_point_equal (&x->points[i], &y->points[i], dx, dy))
+	    return FALSE;
+
+    return TRUE;
+}
+
+static cairo_bool_t
+span_geometry_equal (const span_entry_t *entry, const cairo_path_fixed_t *path,
+		     const cairo_clip_t *clip, const cairo_rectangle_int_t *bounds)
+{
+    const cairo_clip_t *a = &entry->clip;
+    int x = bounds->x - entry->bounds.x, y = bounds->y - entry->bounds.y;
+    cairo_fixed_t dx = _cairo_fixed_from_int (x), dy = _cairo_fixed_from_int (y);
+
+    if (entry->bounds.width != bounds->width || entry->bounds.height != bounds->height ||
+	a->extents.x + x != clip->extents.x || a->extents.y + y != clip->extents.y ||
+	a->extents.width != clip->extents.width || a->extents.height != clip->extents.height ||
+	! translated_point_equal (&a->boxes[0].p1, &clip->boxes[0].p1, dx, dy) ||
+	! translated_point_equal (&a->boxes[0].p2, &clip->boxes[0].p2, dx, dy) ||
+	! translated_path_equal (&entry->path, path, dx, dy))
+	return FALSE;
+
+    if (! a->path || ! clip->path)
+	return a->path == clip->path;
+
+    return a->path->fill_rule == clip->path->fill_rule &&
+	   a->path->antialias == clip->path->antialias &&
+	   a->path->tolerance == clip->path->tolerance &&
+	   translated_path_equal (&a->path->path, &clip->path->path, dx, dy);
+}
+
+static span_entry_t *
+span_cache_lookup (cairo_composite_rectangles_t *extents,
+		   const cairo_path_fixed_t *path,
+		   cairo_fill_rule_t rule,
+		   double tolerance,
+		   cairo_antialias_t aa)
+{
+    cairo_surface_t *surface = extents->surface;
+    cairo_clip_t *clip = extents->clip;
+    span_cache_t *cache;
+    span_entry_t *entry;
+    uint32_t size;
+    unsigned int i;
+
+    if (surface->backend != &_cairo_image_surface_backend ||
+	to_image_surface (surface)->format != CAIRO_FORMAT_ARGB32 ||
+	extents->op != CAIRO_OPERATOR_OVER ||
+	extents->source_pattern.base.type != CAIRO_PATTERN_TYPE_SOLID ||
+	! path->has_curve_to || cairo_path_tail (path) != cairo_path_head (path) ||
+	clip->num_boxes != 1 ||
+	(clip->path && (clip->path->prev ||
+			cairo_path_tail (&clip->path->path) != cairo_path_head (&clip->path->path))))
+	return NULL;
+
+#if CAIRO_NO_MUTEX
+    if (shared_span_cache == NULL) {
+	shared_span_cache = _cairo_calloc (sizeof (*shared_span_cache));
+	if (shared_span_cache == NULL)
+	    return NULL;
+    }
+    cache = shared_span_cache;
+#else
+    cache = _cairo_user_data_array_get_data (&surface->user_data, &span_cache_key);
+    if (cache == NULL) {
+	cache = _cairo_calloc (sizeof (*cache));
+	if (cache == NULL)
+	    return NULL;
+	if (_cairo_user_data_array_set_data (&surface->user_data, &span_cache_key,
+					     cache, span_cache_destroy)) {
+	    free (cache);
+	    return NULL;
+	}
+    }
+
+#endif
+
+    for (i = 0; i < cache->count; i++) {
+	entry = cache->entries[i];
+	if (entry->num_rows && entry->rule == rule && entry->aa == aa &&
+	    entry->tolerance == tolerance &&
+	    span_geometry_equal (entry, path, clip, &extents->unbounded)) {
+	    /* Keep frequently reused shapes ahead of changing edges. */
+	    memmove (cache->entries + 1, cache->entries, i * sizeof (entry));
+	    cache->entries[0] = entry;
+	    return entry;
+	}
+    }
+
+    size = ((uint32_t) extents->unbounded.width << 16) | extents->unbounded.height;
+    for (i = 0; i < ARRAY_LENGTH (cache->recent); i++)
+	if (cache->recent[i] == size)
+	    break;
+
+    cache->recent[cache->cursor++ % ARRAY_LENGTH (cache->recent)] = size;
+    if (i == ARRAY_LENGTH (cache->recent))
+	return NULL;
+
+    if (cache->count < ARRAY_LENGTH (cache->entries)) {
+	entry = _cairo_malloc (sizeof (*entry));
+	if (entry == NULL)
+	    return NULL;
+    } else {
+	entry = cache->entries[--cache->count];
+	_cairo_path_fixed_fini (&entry->path);
+	if (entry->clip.path)
+	    _cairo_clip_path_destroy (entry->clip.path);
+    }
+    /* A single embedded buffer needs no allocation in init_copy. */
+    if (_cairo_path_fixed_init_copy (&entry->path, path)) {
+	free (entry);
+	return NULL;
+    }
+    memmove (cache->entries + 1, cache->entries, cache->count * sizeof (entry));
+    cache->entries[0] = entry;
+    cache->count++;
+    entry->span_dx = 0;
+    entry->clip.extents = clip->extents;
+    entry->clip.num_boxes = 1;
+    entry->clip.boxes = &entry->clip.embedded_box;
+    entry->clip.embedded_box = clip->boxes[0];
+    entry->clip.path = clip->path ? _cairo_clip_path_reference (clip->path) : NULL;
+    entry->bounds = extents->unbounded;
+    entry->rule = rule;
+    entry->aa = aa;
+    entry->tolerance = tolerance;
+    entry->num_rows = entry->num_spans = 0;
+    return entry;
+}
+
+typedef struct {
+    cairo_span_renderer_t base;
+    cairo_span_renderer_t *target;
+    span_entry_t *entry;
+} span_recorder_t;
+
+static cairo_status_t
+record_rows (void *data, int y, int height,
+	     const cairo_half_open_span_t *spans, unsigned int count)
+{
+    span_recorder_t *recorder = data;
+    span_entry_t *entry = recorder->entry;
+
+    if (entry) {
+	if (entry->num_rows == ARRAY_LENGTH (entry->rows) ||
+	    count > ARRAY_LENGTH (entry->spans) - entry->num_spans) {
+	    /* Continue drawing, but never publish a partial recording. */
+	    entry->num_rows = 0;
+	    recorder->entry = NULL;
+	} else {
+	    unsigned int row = entry->num_rows++;
+	    entry->rows[row].y = y;
+	    entry->rows[row].height = height;
+	    entry->rows[row].count = count;
+	    if (count)
+		memcpy (entry->spans + entry->num_spans, spans, count * sizeof (*spans));
+	    entry->num_spans += count;
+	}
+    }
+    return recorder->target->render_rows (recorder->target, y, height, spans, count);
+}
+
+static cairo_int_status_t
+replay_rows (const cairo_spans_compositor_t *compositor,
+	     cairo_composite_rectangles_t *extents, span_entry_t *entry)
+{
+    cairo_abstract_span_renderer_t renderer;
+    cairo_int_status_t status;
+    unsigned int row, first = 0;
+    int dx = extents->unbounded.x - entry->bounds.x;
+    int dy = extents->unbounded.y - entry->bounds.y;
+
+    /* Restore the tighter, post-intersection bounds for the renderer
+     * and damage accounting. The clip is already baked into the spans. */
+    extents->bounded = entry->bounded;
+    extents->unbounded = entry->unbounded;
+    extents->mask = entry->mask;
+    extents->bounded.x += dx;
+    extents->bounded.y += dy;
+    extents->unbounded.x += dx;
+    extents->unbounded.y += dy;
+    extents->mask.x += dx;
+    extents->mask.y += dy;
+
+    /* Spans are already clipped to image coordinates. Only their integer
+     * origin changes. Leave the fixed-point lookup key untouched. */
+    if (dx != entry->span_dx) {
+	unsigned int i;
+	for (i = 0; i < entry->num_spans; i++)
+	    entry->spans[i].x += dx - entry->span_dx;
+	entry->span_dx = dx;
+    }
+    status = compositor->renderer_init (&renderer, extents, entry->aa, FALSE);
+    for (row = 0; !status && row < entry->num_rows; row++) {
+	status = renderer.base.render_rows (&renderer, entry->rows[row].y + dy,
+					    entry->rows[row].height,
+					    entry->spans + first, entry->rows[row].count);
+	first += entry->rows[row].count;
+    }
+    compositor->renderer_fini (&renderer, status);
+    return status;
+}
+#endif
+
 typedef struct {
     cairo_polygon_t	*polygon;
     cairo_fill_rule_t	 fill_rule;
@@ -65,7 +363,8 @@ composite_polygon (const cairo_spans_compositor_t	*compositor,
 		   cairo_composite_rectangles_t		 *extents,
 		   cairo_polygon_t			*polygon,
 		   cairo_fill_rule_t			 fill_rule,
-		   cairo_antialias_t			 antialias);
+		   cairo_antialias_t			 antialias,
+		   span_entry_t			*entry);
 
 static cairo_int_status_t
 composite_boxes (const cairo_spans_compositor_t *compositor,
@@ -77,7 +376,8 @@ clip_and_composite_polygon (const cairo_spans_compositor_t	*compositor,
 			    cairo_composite_rectangles_t	 *extents,
 			    cairo_polygon_t			*polygon,
 			    cairo_fill_rule_t			 fill_rule,
-			    cairo_antialias_t			 antialias);
+			    cairo_antialias_t			 antialias,
+			    span_entry_t			*entry);
 static cairo_surface_t *
 get_clip_surface (const cairo_spans_compositor_t *compositor,
 		  cairo_surface_t *dst,
@@ -170,7 +470,7 @@ get_clip_surface (const cairo_spans_compositor_t *compositor,
 	goto cleanup_polygon;
 
     status = composite_polygon (compositor, &composite,
-				&polygon, fill_rule, antialias);
+				&polygon, fill_rule, antialias, NULL);
     _cairo_composite_rectangles_fini (&composite);
     _cairo_polygon_fini (&polygon);
     if (unlikely (status))
@@ -222,7 +522,7 @@ get_clip_surface (const cairo_spans_compositor_t *compositor,
 	    goto cleanup_polygon;
 
 	status = composite_polygon (compositor, &composite,
-				    &polygon, fill_rule, antialias);
+				    &polygon, fill_rule, antialias, NULL);
 	_cairo_composite_rectangles_fini (&composite);
 	_cairo_polygon_fini (&polygon);
 	if (unlikely (status))
@@ -321,7 +621,7 @@ fixup_unbounded_polygon (const cairo_spans_compositor_t *compositor,
 	goto cleanup_polygon;
 
     status = composite_polygon (compositor, &composite,
-				&polygon, fill_rule, antialias);
+				&polygon, fill_rule, antialias, NULL);
 
     _cairo_composite_rectangles_fini (&composite);
 cleanup_polygon:
@@ -751,7 +1051,8 @@ composite_polygon (const cairo_spans_compositor_t	*compositor,
 		   cairo_composite_rectangles_t		 *extents,
 		   cairo_polygon_t			*polygon,
 		   cairo_fill_rule_t			 fill_rule,
-		   cairo_antialias_t			 antialias)
+		   cairo_antialias_t			 antialias,
+		   span_entry_t			*entry)
 {
     cairo_abstract_span_renderer_t renderer;
     cairo_scan_converter_t *converter;
@@ -797,8 +1098,21 @@ composite_polygon (const cairo_spans_compositor_t	*compositor,
 
     status = compositor->renderer_init (&renderer, extents,
 					antialias, needs_clip);
-    if (likely (status == CAIRO_INT_STATUS_SUCCESS))
-	status = converter->generate (converter, &renderer.base);
+    if (likely (status == CAIRO_INT_STATUS_SUCCESS)) {
+#if CAIRO_IMAGE_SPAN_CACHE
+	if (entry) {
+	    span_recorder_t recorder = { { 0 }, &renderer.base, entry };
+	    recorder.base.render_rows = record_rows;
+	    entry->bounded = extents->bounded;
+	    entry->unbounded = extents->unbounded;
+	    entry->mask = extents->mask;
+	    status = converter->generate (converter, &recorder.base);
+	    if (unlikely (status))
+		entry->num_rows = 0;
+	} else
+#endif
+	    status = converter->generate (converter, &renderer.base);
+    }
     compositor->renderer_fini (&renderer, status);
 
 cleanup_converter:
@@ -865,7 +1179,7 @@ clip_and_composite_boxes (const cairo_spans_compositor_t	*compositor,
 	    extents->clip = clip;
 
 	    status = clip_and_composite_polygon (compositor, extents, &polygon,
-						 fill_rule, antialias);
+						 fill_rule, antialias, NULL);
 
 	    clip = extents->clip;
 	    extents->clip = saved_clip;
@@ -894,7 +1208,7 @@ clip_and_composite_boxes (const cairo_spans_compositor_t	*compositor,
 
     status = composite_polygon (compositor, extents, &polygon,
 				CAIRO_FILL_RULE_WINDING,
-				CAIRO_ANTIALIAS_DEFAULT);
+				CAIRO_ANTIALIAS_DEFAULT, NULL);
     _cairo_polygon_fini (&polygon);
 
     return status;
@@ -905,7 +1219,8 @@ clip_and_composite_polygon (const cairo_spans_compositor_t	*compositor,
 			    cairo_composite_rectangles_t	 *extents,
 			    cairo_polygon_t			*polygon,
 			    cairo_fill_rule_t			 fill_rule,
-			    cairo_antialias_t			 antialias)
+			    cairo_antialias_t			 antialias,
+			    span_entry_t			*entry)
 {
     cairo_int_status_t status;
 
@@ -965,7 +1280,7 @@ clip_and_composite_polygon (const cairo_spans_compositor_t	*compositor,
     }
 
     return composite_polygon (compositor, extents,
-			      polygon, fill_rule, antialias);
+			      polygon, fill_rule, antialias, entry);
 }
 
 /* high-level compositor interface */
@@ -1081,7 +1396,7 @@ _cairo_spans_compositor_stroke (const cairo_compositor_t	*_compositor,
 	    }
 
 	    status = clip_and_composite_polygon (compositor, extents, &polygon,
-						 fill_rule, antialias);
+						 fill_rule, antialias, NULL);
 
 	    if (extents->is_bounded) {
 		_cairo_clip_destroy (extents->clip);
@@ -1129,7 +1444,13 @@ _cairo_spans_compositor_fill (const cairo_compositor_t		*_compositor,
     if (status == CAIRO_INT_STATUS_UNSUPPORTED) {
 	cairo_polygon_t polygon;
 	cairo_box_t limits;
+	span_entry_t *entry = NULL;
 
+#if CAIRO_IMAGE_SPAN_CACHE
+	entry = span_cache_lookup (extents, path, fill_rule, tolerance, antialias);
+	if (entry && entry->num_rows)
+	    return replay_rows (compositor, extents, entry);
+#endif
 	TRACE((stderr, "%s - polygon\n", __FUNCTION__));
 
 	if (! _cairo_rectangle_contains_rectangle (&extents->unbounded,
@@ -1172,7 +1493,7 @@ _cairo_spans_compositor_fill (const cairo_compositor_t		*_compositor,
 	    }
 
 	    status = clip_and_composite_polygon (compositor, extents, &polygon,
-						 fill_rule, antialias);
+						 fill_rule, antialias, entry);
 
 	    if (extents->is_bounded) {
 		_cairo_clip_destroy (extents->clip);
